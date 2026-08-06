@@ -2,6 +2,45 @@
 
 All notable changes to `bedrock-leveldb` are tracked here.
 
+## 0.4.0 - 2026-08-03
+
+### Changed
+
+- Native SSTables are emitted through a bounded streaming writer instead of
+  building the complete table and a nested copy of every data block in memory.
+- Native data and index blocks now use restart interval 16 with shared-key
+  prefix compression.
+- Database reads hold a shared database guard instead of cloning an
+  `Arc<BTreeMap>` snapshot and forcing later writers through
+  `Arc::make_mut` full-map copies.
+- Default reads use the native cache. Large one-shot scans can still opt out
+  with `CachePolicy::Bypass`.
+- Native table files are cached as shared handles and read with positional I/O,
+  avoiding repeated opens and shared seek cursors.
+- Exact batches keep unresolved keys sorted and group them by table range and
+  native data block.
+- Parallel scans reuse bounded Rayon pools and default to a `workers × 4`
+  queue instead of a per-record `workers × 256` backlog.
+
+### Fixed
+
+- Full compaction now rewrites the complete visible state, commits the new
+  manifest and WAL before removing obsolete files, and reclaims old tables,
+  tombstones, and overlay state.
+- Empty explicit flushes no longer create empty or redundant tables.
+- Native table scans use one previous-key buffer for duplicate-version
+  suppression instead of allocating a `BTreeSet<Vec<u8>>` per table scan.
+- Overlay shadow checks borrow the read-guarded memtable directly instead of
+  cloning every hidden key, and parallel entry byte counts are no longer
+  accumulated twice.
+
+### Compatibility
+
+- Long reads now block writes for the duration of the read guard. This trades
+  write concurrency for bounded memory and removes full-overlay copy-on-write
+  amplification. A generation-based memtable can replace this boundary in a
+  later release without changing the public API.
+
 ## 0.3.1 - 2026-07-14
 
 ### Fixed

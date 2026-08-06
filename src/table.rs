@@ -7,9 +7,11 @@ use crate::options::{CompressionPolicy, ScanOutcome, VisitorControl};
 use bytes::Bytes;
 #[cfg(feature = "mmap")]
 use memmap2::Mmap;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Write};
+#[cfg(not(any(unix, windows)))]
+use std::io::{Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,7 @@ const LEVELDB_TABLE_MAGIC: u64 = 0xdb47_7524_8b80_fb57;
 const LEVELDB_FOOTER_LEN: usize = 48;
 const LEVELDB_BLOCK_TRAILER_LEN: usize = 5;
 const NATIVE_DATA_BLOCK_TARGET: usize = 4 * 1024;
+const NATIVE_RESTART_INTERVAL: usize = 16;
 
 enum TableBuffer {
     Heap(Bytes),
@@ -76,6 +79,7 @@ pub(crate) struct NativeBlockCache {
     index_capacity: usize,
     inner: Mutex<NativeBlockCacheInner>,
     indexes: Mutex<NativeIndexCacheInner>,
+    files: Mutex<HashMap<PathBuf, Arc<File>>>,
 }
 
 #[derive(Debug, Default)]
@@ -121,6 +125,7 @@ impl NativeBlockCache {
             index_capacity: capacity / 4,
             inner: Mutex::new(NativeBlockCacheInner::default()),
             indexes: Mutex::new(NativeIndexCacheInner::default()),
+            files: Mutex::new(HashMap::new()),
         }
     }
 
@@ -198,10 +203,64 @@ impl NativeBlockCache {
         }
     }
 
-    fn open_table_file(path: &Path) -> Result<File> {
-        // `File::try_clone` duplicates an OS handle but shares its seek cursor. Table reads
-        // seek before every block, so cached clones corrupt concurrent reads.
-        open_table_file_uncached(path)
+    pub(crate) fn invalidate_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            let removed_bytes = inner
+                .entries
+                .iter()
+                .filter(|(key, _)| paths.iter().any(|path| path == &key.path))
+                .map(|(_, block)| block.len())
+                .sum::<usize>();
+            inner
+                .entries
+                .retain(|key, _| !paths.iter().any(|path| path == &key.path));
+            inner.bytes = inner.bytes.saturating_sub(removed_bytes);
+            inner
+                .order
+                .retain(|key| !paths.iter().any(|path| path == &key.path));
+        }
+        if let Ok(mut indexes) = self.indexes.lock() {
+            let removed_bytes = indexes
+                .entries
+                .iter()
+                .filter(|(key, _)| paths.iter().any(|path| path == &key.path))
+                .map(|(_, entries)| native_index_entries_size(entries))
+                .sum::<usize>();
+            indexes
+                .entries
+                .retain(|key, _| !paths.iter().any(|path| path == &key.path));
+            indexes.bytes = indexes.bytes.saturating_sub(removed_bytes);
+            indexes
+                .order
+                .retain(|key| !paths.iter().any(|path| path == &key.path));
+        }
+        if let Ok(mut files) = self.files.lock() {
+            files.retain(|path, _| !paths.iter().any(|obsolete| obsolete == path));
+        }
+    }
+
+    fn open_table_file(&self, path: &Path) -> Result<Arc<File>> {
+        if let Some(file) = self
+            .files
+            .lock()
+            .ok()
+            .and_then(|files| files.get(path).cloned())
+        {
+            return Ok(file);
+        }
+        let file = Arc::new(open_table_file_uncached(path)?);
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| LevelDbError::lock_poisoned("caching native table file"))?;
+        Ok(Arc::clone(
+            files
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Arc::clone(&file)),
+        ))
     }
 }
 
@@ -278,89 +337,209 @@ pub(crate) fn write_native_table(
         sequence,
         crate::coding::VALUE_TYPE_VALUE,
     );
-    let blocks = native_data_blocks(entries, sequence);
-    let data_compression = compression_tag(compression);
-    let mut table = Vec::new();
-    let mut index_entries = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let largest_key = block.last().expect("native block is not empty").0.clone();
-        let handle = append_native_data_block(&mut table, &block, compression, data_compression)?;
-        let mut handle_bytes = Vec::new();
-        write_block_handle(handle, &mut handle_bytes);
-        index_entries.push((largest_key, Bytes::from(handle_bytes)));
-    }
-
-    let index_offset = u64::try_from(table.len())
-        .map_err(|_| LevelDbError::invalid_argument("native index offset overflow".to_string()))?;
-    let index_block = encode_native_block(&index_entries)?;
-    table.extend_from_slice(&index_block);
-    push_native_block_trailer(&mut table, &index_block, COMPRESSION_NONE);
-    push_native_footer(
-        &mut table,
-        BlockHandle { offset: 0, size: 0 },
-        BlockHandle {
-            offset: index_offset,
-            size: u64::try_from(index_block.len()).map_err(|_| {
-                LevelDbError::invalid_argument("native index block is too large".to_string())
-            })?,
-        },
-    );
 
     let tmp_path = path.with_extension("ldbtmp");
-    fs::write(&tmp_path, &table)
-        .map_err(|error| LevelDbError::io_at("write native table temp file", &tmp_path, error))?;
+    let file = File::create(&tmp_path)
+        .map_err(|error| LevelDbError::io_at("create native table temp file", &tmp_path, error))?;
+    let mut writer = BufWriter::new(file);
+    let data_compression = compression_tag(compression);
+    let mut file_offset = 0_u64;
+    let mut index_entries = Vec::new();
+    let mut block = NativeBlockBuilder::new();
+    let mut block_largest_key = Vec::new();
+
+    for (key, value) in entries {
+        let internal_key = internal_key(key, sequence, crate::coding::VALUE_TYPE_VALUE);
+        if !block.is_empty()
+            && block.estimated_size_after(&internal_key, value) > NATIVE_DATA_BLOCK_TARGET
+        {
+            let encoded = block.finish()?;
+            let handle = write_native_block(
+                &mut writer,
+                &mut file_offset,
+                &encoded,
+                compression,
+                data_compression,
+            )?;
+            let mut handle_bytes = Vec::new();
+            write_block_handle(handle, &mut handle_bytes);
+            index_entries.push((
+                std::mem::take(&mut block_largest_key),
+                Bytes::from(handle_bytes),
+            ));
+            block = NativeBlockBuilder::new();
+        }
+        block.add(&internal_key, value)?;
+        block_largest_key = internal_key;
+    }
+
+    if !block.is_empty() {
+        let encoded = block.finish()?;
+        let handle = write_native_block(
+            &mut writer,
+            &mut file_offset,
+            &encoded,
+            compression,
+            data_compression,
+        )?;
+        let mut handle_bytes = Vec::new();
+        write_block_handle(handle, &mut handle_bytes);
+        index_entries.push((block_largest_key, Bytes::from(handle_bytes)));
+    }
+
+    let index_offset = file_offset;
+    let index_block = encode_native_block(&index_entries)?;
+    let index_handle = write_native_block(
+        &mut writer,
+        &mut file_offset,
+        &index_block,
+        CompressionPolicy::None,
+        COMPRESSION_NONE,
+    )?;
+    debug_assert_eq!(index_handle.offset, index_offset);
+
+    let footer = native_footer(BlockHandle { offset: 0, size: 0 }, index_handle);
+    writer
+        .write_all(&footer)
+        .map_err(|error| LevelDbError::io_at("write native table footer", &tmp_path, error))?;
+    file_offset = file_offset
+        .saturating_add(u64::try_from(footer.len()).expect("fixed footer length fits in u64"));
+    writer
+        .flush()
+        .map_err(|error| LevelDbError::io_at("flush native table", &tmp_path, error))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|error| LevelDbError::io_at("sync native table", &tmp_path, error))?;
+    drop(writer);
     replace_file(&tmp_path, path)?;
 
     Ok(WrittenNativeTable {
-        file_size: u64::try_from(table.len())
-            .map_err(|_| LevelDbError::invalid_argument("native table is too large".to_string()))?,
+        file_size: file_offset,
         smallest_internal_key,
         largest_internal_key,
     })
 }
 
-fn native_data_blocks(
-    entries: &BTreeMap<Vec<u8>, Bytes>,
-    sequence: u64,
-) -> Vec<Vec<(Vec<u8>, Bytes)>> {
-    let mut blocks = Vec::new();
-    let mut block = Vec::new();
-    let mut block_len = 4_usize;
-    for (key, value) in entries {
-        let internal_key = internal_key(key, sequence, crate::coding::VALUE_TYPE_VALUE);
-        let entry_len = native_block_entry_len(&internal_key, value);
-        if !block.is_empty() && block_len.saturating_add(entry_len) > NATIVE_DATA_BLOCK_TARGET {
-            blocks.push(block);
-            block = Vec::new();
-            block_len = 4;
-        }
-        block_len = block_len.saturating_add(entry_len);
-        block.push((internal_key, value.clone()));
-    }
-    if !block.is_empty() {
-        blocks.push(block);
-    }
-    blocks
-}
-
-fn append_native_data_block(
-    table: &mut Vec<u8>,
-    entries: &[(Vec<u8>, Bytes)],
+fn write_native_block(
+    writer: &mut impl Write,
+    file_offset: &mut u64,
+    raw: &[u8],
     compression: CompressionPolicy,
     compression_tag: u8,
 ) -> Result<BlockHandle> {
-    let encoded = compress_payload(compression, &encode_native_block(entries)?)?;
+    let encoded = compress_payload(compression, raw)?;
     let handle = BlockHandle {
-        offset: u64::try_from(table.len()).map_err(|_| {
-            LevelDbError::invalid_argument("native data block offset overflow".to_string())
-        })?,
-        size: u64::try_from(encoded.len()).map_err(|_| {
-            LevelDbError::invalid_argument("native data block is too large".to_string())
-        })?,
+        offset: *file_offset,
+        size: u64::try_from(encoded.len())
+            .map_err(|_| LevelDbError::invalid_argument("native block is too large".to_string()))?,
     };
-    table.extend_from_slice(&encoded);
-    push_native_block_trailer(table, &encoded, compression_tag);
+    writer.write_all(&encoded)?;
+    let mut trailer = [0_u8; LEVELDB_BLOCK_TRAILER_LEN];
+    trailer[0] = compression_tag;
+    trailer[1..].copy_from_slice(
+        &crate::coding::masked_crc32c(&[&encoded, &[compression_tag]]).to_le_bytes(),
+    );
+    writer.write_all(&trailer)?;
+    *file_offset = file_offset
+        .saturating_add(handle.size)
+        .saturating_add(LEVELDB_BLOCK_TRAILER_LEN as u64);
     Ok(handle)
+}
+
+struct NativeBlockBuilder {
+    data: Vec<u8>,
+    restarts: Vec<u32>,
+    previous_key: Vec<u8>,
+    entries_since_restart: usize,
+}
+
+impl NativeBlockBuilder {
+    fn new() -> Self {
+        Self {
+            data: Vec::with_capacity(NATIVE_DATA_BLOCK_TARGET),
+            restarts: Vec::new(),
+            previous_key: Vec::new(),
+            entries_since_restart: NATIVE_RESTART_INTERVAL,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.previous_key.is_empty() && self.data.is_empty()
+    }
+
+    fn estimated_size_after(&self, key: &[u8], value: &[u8]) -> usize {
+        self.data
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+            .saturating_add(15)
+            .saturating_add((self.restarts.len() + 1).saturating_mul(4))
+            .saturating_add(4)
+    }
+
+    fn add(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let restart = self.entries_since_restart >= NATIVE_RESTART_INTERVAL;
+        let shared = if restart {
+            self.restarts
+                .push(u32::try_from(self.data.len()).map_err(|_| {
+                    LevelDbError::invalid_argument("native block offset exceeds u32".to_string())
+                })?);
+            self.entries_since_restart = 0;
+            0
+        } else {
+            common_prefix_len(&self.previous_key, key)
+        };
+        let non_shared = &key[shared..];
+        put_varint32(
+            u32::try_from(shared).map_err(|_| {
+                LevelDbError::invalid_argument("native shared key length exceeds u32".to_string())
+            })?,
+            &mut self.data,
+        );
+        put_varint32(
+            u32::try_from(non_shared.len()).map_err(|_| {
+                LevelDbError::invalid_argument("native key length exceeds u32".to_string())
+            })?,
+            &mut self.data,
+        );
+        put_varint32(
+            u32::try_from(value.len()).map_err(|_| {
+                LevelDbError::invalid_argument("native value length exceeds u32".to_string())
+            })?,
+            &mut self.data,
+        );
+        self.data.extend_from_slice(non_shared);
+        self.data.extend_from_slice(value);
+        self.previous_key.clear();
+        self.previous_key.extend_from_slice(key);
+        self.entries_since_restart = self.entries_since_restart.saturating_add(1);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        if self.restarts.is_empty() {
+            self.restarts.push(0);
+        }
+        for restart in &self.restarts {
+            self.data.extend_from_slice(&restart.to_le_bytes());
+        }
+        self.data.extend_from_slice(
+            &u32::try_from(self.restarts.len())
+                .map_err(|_| {
+                    LevelDbError::invalid_argument("native restart count is too large".to_string())
+                })?
+                .to_le_bytes(),
+        );
+        Ok(self.data)
+    }
+}
+
+fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left == right)
+        .count()
 }
 
 pub(crate) fn read_table(path: &Path, paranoid_checks: bool) -> Result<BTreeMap<Vec<u8>, Bytes>> {
@@ -874,31 +1053,70 @@ fn read_custom_table_bytes(
     path: &Path,
     cache: Option<&NativeBlockCache>,
 ) -> Result<Option<Vec<u8>>> {
-    let mut file = open_table_file(path, cache)?;
+    let file = open_table_file(path, cache)?;
     let mut header = [0_u8; TABLE_MAGIC.len()];
-    let bytes_read = file
-        .read(&mut header)
+    let bytes_read = read_at(&file, &mut header, 0)
         .map_err(|error| LevelDbError::io_at("read table header", path, error))?;
     if bytes_read != TABLE_MAGIC.len() || header != *TABLE_MAGIC {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&header);
-    file.read_to_end(&mut bytes)
+    let file_len = usize::try_from(
+        file.metadata()
+            .map_err(|error| LevelDbError::io_at("stat table", path, error))?
+            .len(),
+    )
+    .map_err(|_| LevelDbError::corruption("custom table length overflows usize".to_string()))?;
+    let mut bytes = vec![0_u8; file_len];
+    read_exact_at(&file, &mut bytes, 0)
         .map_err(|error| LevelDbError::io_at("read table body", path, error))?;
     Ok(Some(bytes))
 }
 
-fn open_table_file(path: &Path, cache: Option<&NativeBlockCache>) -> Result<File> {
-    if cache.is_some() {
-        NativeBlockCache::open_table_file(path)
+fn open_table_file(path: &Path, cache: Option<&NativeBlockCache>) -> Result<Arc<File>> {
+    if let Some(cache) = cache {
+        cache.open_table_file(path)
     } else {
-        open_table_file_uncached(path)
+        open_table_file_uncached(path).map(Arc::new)
     }
 }
 
 fn open_table_file_uncached(path: &Path) -> Result<File> {
     File::open(path).map_err(|error| LevelDbError::io_at("open native table", path, error))
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read(buffer)
+}
+
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buffer.is_empty() {
+        match read_at(file, buffer, offset)? {
+            0 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill positional read buffer",
+                ));
+            }
+            read => {
+                offset = offset.saturating_add(read as u64);
+                buffer = &mut buffer[read..];
+            }
+        }
+    }
+    Ok(())
 }
 
 fn native_index_entries_size(entries: &[NativeIndexEntry]) -> usize {
@@ -954,20 +1172,20 @@ fn for_each_native_table_entry_seeked<F>(
 where
     F: FnMut(&[u8], &Bytes) -> Result<VisitorControl>,
 {
-    let mut file = open_table_file(path, cache)?;
-    let index_entries = read_native_index_entries(&mut file, path, paranoid_checks, cache)?;
+    let file = open_table_file(path, cache)?;
+    let index_entries = read_native_index_entries(&file, path, paranoid_checks, cache)?;
     let mut outcome = ScanOutcome::empty();
-    let mut seen_user_keys = BTreeSet::new();
+    let mut previous_user_key = Vec::new();
     for entry in index_entries.iter() {
         let mut handle_input = entry.value.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
         let data_block =
-            read_native_block_from_file(&mut file, path, data_handle, paranoid_checks, cache)?;
+            read_native_block_from_file(&file, path, data_handle, paranoid_checks, cache)?;
         for (internal_key, value) in decode_native_block_entries_bytes(&data_block)? {
             let Some((user_key, is_value)) = split_internal_key(&internal_key) else {
                 continue;
             };
-            if !seen_user_keys.insert(user_key.to_vec()) {
+            if !is_next_user_key(&mut previous_user_key, user_key) {
                 continue;
             }
             if is_value {
@@ -991,15 +1209,15 @@ fn for_each_native_table_key_seeked<F>(
 where
     F: FnMut(&[u8]) -> Result<VisitorControl>,
 {
-    let mut file = open_table_file(path, cache)?;
-    let index_entries = read_native_index_entries(&mut file, path, paranoid_checks, cache)?;
+    let file = open_table_file(path, cache)?;
+    let index_entries = read_native_index_entries(&file, path, paranoid_checks, cache)?;
     let mut outcome = ScanOutcome::empty();
     let mut previous_user_key = Vec::new();
     for entry in index_entries.iter() {
         let mut handle_input = entry.value.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
         let data_block =
-            read_native_block_from_file(&mut file, path, data_handle, paranoid_checks, cache)?;
+            read_native_block_from_file(&file, path, data_handle, paranoid_checks, cache)?;
         let stopped =
             decode_native_block_entry_ranges(&data_block, |internal_key, value_range| {
                 let Some((user_key, is_value)) = split_internal_key(internal_key) else {
@@ -1034,10 +1252,10 @@ fn for_each_native_table_prefix_seeked<F>(
 where
     F: FnMut(&[u8], &Bytes) -> Result<VisitorControl>,
 {
-    let mut file = open_table_file(path, cache)?;
-    let index_entries = read_native_index_entries(&mut file, path, paranoid_checks, cache)?;
+    let file = open_table_file(path, cache)?;
+    let index_entries = read_native_index_entries(&file, path, paranoid_checks, cache)?;
     let mut outcome = ScanOutcome::empty();
-    let mut seen_user_keys = BTreeSet::new();
+    let mut previous_user_key = Vec::new();
     for entry in index_entries.iter() {
         let Some((largest_key, _)) = split_internal_key(entry.key.as_ref()) else {
             continue;
@@ -1048,12 +1266,12 @@ where
         let mut handle_input = entry.value.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
         let data_block =
-            read_native_block_from_file(&mut file, path, data_handle, paranoid_checks, cache)?;
+            read_native_block_from_file(&file, path, data_handle, paranoid_checks, cache)?;
         for (internal_key, value) in decode_native_block_entries_bytes(&data_block)? {
             let Some((user_key, is_value)) = split_internal_key(&internal_key) else {
                 continue;
             };
-            if !seen_user_keys.insert(user_key.to_vec()) {
+            if !is_next_user_key(&mut previous_user_key, user_key) {
                 continue;
             }
             if user_key.starts_with(prefix) {
@@ -1082,8 +1300,8 @@ fn for_each_native_table_prefix_key_seeked<F>(
 where
     F: FnMut(&[u8]) -> Result<VisitorControl>,
 {
-    let mut file = open_table_file(path, cache)?;
-    let index_entries = read_native_index_entries(&mut file, path, paranoid_checks, cache)?;
+    let file = open_table_file(path, cache)?;
+    let index_entries = read_native_index_entries(&file, path, paranoid_checks, cache)?;
     let mut outcome = ScanOutcome::empty();
     let mut previous_user_key = Vec::new();
     for entry in index_entries.iter() {
@@ -1096,7 +1314,7 @@ where
         let mut handle_input = entry.value.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
         let data_block =
-            read_native_block_from_file(&mut file, path, data_handle, paranoid_checks, cache)?;
+            read_native_block_from_file(&file, path, data_handle, paranoid_checks, cache)?;
         let mut reached_prefix_end = false;
         let stopped =
             decode_native_block_entry_ranges(&data_block, |internal_key, value_range| {
@@ -1141,7 +1359,7 @@ where
 {
     let index_entries = read_native_index_entries_bytes(path, table_bytes, paranoid_checks)?;
     let mut outcome = ScanOutcome::empty();
-    let mut seen_user_keys = BTreeSet::new();
+    let mut previous_user_key = Vec::new();
     for (_, handle_bytes) in index_entries {
         let mut handle_input = handle_bytes.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
@@ -1150,7 +1368,7 @@ where
             let Some((user_key, is_value)) = split_internal_key(internal_key) else {
                 return Ok(VisitorControl::Continue);
             };
-            if !seen_user_keys.insert(user_key.to_vec()) {
+            if !is_next_user_key(&mut previous_user_key, user_key) {
                 return Ok(VisitorControl::Continue);
             }
             if is_value {
@@ -1181,7 +1399,7 @@ where
 {
     let index_entries = read_native_index_entries_bytes(path, table_bytes, paranoid_checks)?;
     let mut outcome = ScanOutcome::empty();
-    let mut seen_user_keys = BTreeSet::new();
+    let mut previous_user_key = Vec::new();
     for (index_key, handle_bytes) in index_entries {
         let Some((largest_key, _)) = split_internal_key(&index_key) else {
             continue;
@@ -1196,7 +1414,7 @@ where
             let Some((user_key, is_value)) = split_internal_key(internal_key) else {
                 return Ok(VisitorControl::Continue);
             };
-            if !seen_user_keys.insert(user_key.to_vec()) {
+            if !is_next_user_key(&mut previous_user_key, user_key) {
                 return Ok(VisitorControl::Continue);
             }
             if user_key.starts_with(prefix) && is_value {
@@ -1221,8 +1439,8 @@ fn get_native_table_entry_seeked(
     paranoid_checks: bool,
     cache: Option<&NativeBlockCache>,
 ) -> Result<Option<Bytes>> {
-    let mut file = open_table_file(path, cache)?;
-    let index_entries = read_native_index_entries(&mut file, path, paranoid_checks, cache)?;
+    let file = open_table_file(path, cache)?;
+    let index_entries = read_native_index_entries(&file, path, paranoid_checks, cache)?;
     for entry in index_entries.iter() {
         let Some((largest_key, _)) = split_internal_key(entry.key.as_ref()) else {
             continue;
@@ -1233,7 +1451,7 @@ fn get_native_table_entry_seeked(
         let mut handle_input = entry.value.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
         let data_block =
-            read_native_block_from_file(&mut file, path, data_handle, paranoid_checks, cache)?;
+            read_native_block_from_file(&file, path, data_handle, paranoid_checks, cache)?;
         let mut found = None;
         decode_native_block_entry_ranges(data_block.as_ref(), |internal_key, value_range| {
             let Some((user_key, is_value)) = split_internal_key(internal_key) else {
@@ -1261,8 +1479,8 @@ fn get_native_table_entries_seeked(
     paranoid_checks: bool,
     cache: Option<&NativeBlockCache>,
 ) -> Result<Vec<Option<Bytes>>> {
-    let mut file = open_table_file(path, cache)?;
-    let index_entries = read_native_index_entries(&mut file, path, paranoid_checks, cache)?;
+    let file = open_table_file(path, cache)?;
+    let index_entries = read_native_index_entries(&file, path, paranoid_checks, cache)?;
     let mut requested = BTreeMap::<Vec<u8>, Vec<usize>>::new();
     for (index, key) in keys.iter().enumerate() {
         requested.entry(key.to_vec()).or_default().push(index);
@@ -1282,7 +1500,7 @@ fn get_native_table_entries_seeked(
         let mut handle_input = entry.value.as_ref();
         let data_handle = read_block_handle(&mut handle_input)?;
         let data_block =
-            read_native_block_from_file(&mut file, path, data_handle, paranoid_checks, cache)?;
+            read_native_block_from_file(&file, path, data_handle, paranoid_checks, cache)?;
         decode_native_block_entry_ranges(data_block.as_ref(), |internal_key, value_range| {
             let Some((user_key, is_value)) = split_internal_key(internal_key) else {
                 return Ok(VisitorControl::Continue);
@@ -1321,7 +1539,7 @@ fn discard_missing_requests_before(requested: &mut BTreeMap<Vec<u8>, Vec<usize>>
 }
 
 fn read_native_index_entries(
-    file: &mut File,
+    file: &File,
     path: &Path,
     paranoid_checks: bool,
     cache: Option<&NativeBlockCache>,
@@ -1388,7 +1606,7 @@ fn read_native_index_entries_bytes(
     collect_native_block_entries(&index_block)
 }
 
-fn read_native_footer(file: &mut File, path: &Path) -> Result<[u8; LEVELDB_FOOTER_LEN]> {
+fn read_native_footer(file: &File, path: &Path) -> Result<[u8; LEVELDB_FOOTER_LEN]> {
     let file_len = file.metadata()?.len();
     if file_len < LEVELDB_FOOTER_LEN as u64 {
         return Err(LevelDbError::corruption(format!(
@@ -1396,11 +1614,12 @@ fn read_native_footer(file: &mut File, path: &Path) -> Result<[u8; LEVELDB_FOOTE
             path.display()
         )));
     }
-    let footer_len =
-        i64::try_from(LEVELDB_FOOTER_LEN).expect("fixed LevelDB footer length fits in i64");
-    file.seek(SeekFrom::End(-footer_len))?;
     let mut footer = [0_u8; LEVELDB_FOOTER_LEN];
-    file.read_exact(&mut footer)?;
+    read_exact_at(
+        file,
+        &mut footer,
+        file_len.saturating_sub(LEVELDB_FOOTER_LEN as u64),
+    )?;
     Ok(footer)
 }
 
@@ -1438,7 +1657,7 @@ fn read_native_table(
     )?);
     let index_entries = decode_native_block_entries_bytes(&index_block)?;
     let mut entries = BTreeMap::new();
-    let mut seen_user_keys = BTreeSet::new();
+    let mut previous_user_key = Vec::new();
 
     for (_, handle_bytes) in index_entries {
         let mut handle_input = handle_bytes.as_ref();
@@ -1453,7 +1672,7 @@ fn read_native_table(
             let Some((user_key, is_value)) = split_internal_key(&internal_key) else {
                 continue;
             };
-            if !seen_user_keys.insert(user_key.to_vec()) {
+            if !is_next_user_key(&mut previous_user_key, user_key) {
                 continue;
             }
             if is_value {
@@ -1597,7 +1816,7 @@ fn read_native_block_value<'a>(
 }
 
 fn read_native_block_from_file(
-    file: &mut File,
+    file: &File,
     path: &Path,
     handle: BlockHandle,
     paranoid_checks: bool,
@@ -1622,9 +1841,8 @@ fn read_native_block_from_file(
     let total_size = size.checked_add(LEVELDB_BLOCK_TRAILER_LEN).ok_or_else(|| {
         LevelDbError::corruption(format!("table {} block trailer overflows", path.display()))
     })?;
-    file.seek(SeekFrom::Start(handle.offset))?;
     let mut block = vec![0_u8; total_size];
-    file.read_exact(&mut block)?;
+    read_exact_at(file, &mut block, handle.offset)?;
 
     let payload = &block[..size];
     let compression = block[size];
@@ -1808,72 +2026,21 @@ fn internal_key(user_key: &[u8], sequence: u64, value_type: u8) -> Vec<u8> {
     key
 }
 
-fn native_block_entry_len(key: &[u8], value: &[u8]) -> usize {
-    native_varint_len(key.len())
-        .saturating_add(native_varint_len(value.len()))
-        .saturating_add(1)
-        .saturating_add(key.len())
-        .saturating_add(value.len())
-        .saturating_add(4)
-}
-
-fn native_varint_len(mut value: usize) -> usize {
-    let mut len = 1_usize;
-    while value >= 0x80 {
-        len = len.saturating_add(1);
-        value >>= 7;
-    }
-    len
-}
-
 fn encode_native_block(entries: &[(Vec<u8>, Bytes)]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut restarts = Vec::with_capacity(entries.len().max(1));
+    let mut builder = NativeBlockBuilder::new();
     for (key, value) in entries {
-        restarts.push(u32::try_from(out.len()).map_err(|_| {
-            LevelDbError::invalid_argument("native block offset exceeds u32".to_string())
-        })?);
-        put_varint32(0, &mut out);
-        put_varint32(
-            u32::try_from(key.len()).map_err(|_| {
-                LevelDbError::invalid_argument("native key is too large".to_string())
-            })?,
-            &mut out,
-        );
-        put_varint32(
-            u32::try_from(value.len()).map_err(|_| {
-                LevelDbError::invalid_argument("native value is too large".to_string())
-            })?,
-            &mut out,
-        );
-        out.extend_from_slice(key);
-        out.extend_from_slice(value);
+        builder.add(key, value)?;
     }
-    for restart in &restarts {
-        out.extend_from_slice(&restart.to_le_bytes());
-    }
-    out.extend_from_slice(
-        &u32::try_from(restarts.len())
-            .map_err(|_| {
-                LevelDbError::invalid_argument("native restart count is too large".to_string())
-            })?
-            .to_le_bytes(),
-    );
-    Ok(out)
+    builder.finish()
 }
 
-fn push_native_block_trailer(out: &mut Vec<u8>, payload: &[u8], compression: u8) {
-    out.push(compression);
-    out.extend_from_slice(&crate::coding::masked_crc32c(&[payload, &[compression]]).to_le_bytes());
-}
-
-fn push_native_footer(out: &mut Vec<u8>, meta_index: BlockHandle, index: BlockHandle) {
+fn native_footer(meta_index: BlockHandle, index: BlockHandle) -> Vec<u8> {
     let mut handles = Vec::new();
     write_block_handle(meta_index, &mut handles);
     write_block_handle(index, &mut handles);
     handles.resize(LEVELDB_FOOTER_LEN - 8, 0);
-    out.extend_from_slice(&handles);
-    out.extend_from_slice(&LEVELDB_TABLE_MAGIC.to_le_bytes());
+    handles.extend_from_slice(&LEVELDB_TABLE_MAGIC.to_le_bytes());
+    handles
 }
 
 fn compression_tag(policy: CompressionPolicy) -> u8 {
@@ -2049,18 +2216,20 @@ mod tests {
     }
 
     #[test]
-    fn cached_table_opens_keep_seek_positions_independent() {
-        let path = temp_table_path("independent-seek-positions");
+    fn cached_table_opens_reuse_positional_file_handle() {
+        let path = temp_table_path("cached-positional-file");
         std::fs::write(&path, b"0123456789").expect("write table bytes");
-        let mut first = NativeBlockCache::open_table_file(&path).expect("open first handle");
-        let mut second = NativeBlockCache::open_table_file(&path).expect("open second handle");
+        let cache = NativeBlockCache::new(1024);
+        let first = cache.open_table_file(&path).expect("open first handle");
+        let second = cache.open_table_file(&path).expect("open second handle");
+        let mut first_byte = [0_u8; 1];
+        let mut second_byte = [0_u8; 1];
+        read_exact_at(&first, &mut first_byte, 1).expect("read first position");
+        read_exact_at(&second, &mut second_byte, 4).expect("read second position");
 
-        first.seek(SeekFrom::Start(1)).expect("seek first handle");
-        second.seek(SeekFrom::Start(4)).expect("seek second handle");
-        let mut byte = [0_u8; 1];
-        first.read_exact(&mut byte).expect("read first handle");
-
-        assert_eq!(byte, [b'1']);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first_byte, [b'1']);
+        assert_eq!(second_byte, [b'4']);
         std::fs::remove_file(path).expect("cleanup");
     }
 

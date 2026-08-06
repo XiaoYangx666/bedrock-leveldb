@@ -78,7 +78,7 @@ impl Default for ReadOptions {
     fn default() -> Self {
         Self {
             checksum: ChecksumMode::Inherit,
-            cache_policy: CachePolicy::Bypass,
+            cache_policy: CachePolicy::Use,
             read_strategy: ReadStrategy::Shared,
             threading: ThreadingOptions::Auto,
             scan_mode: ScanMode::Sequential,
@@ -152,9 +152,9 @@ pub enum ChecksumMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CachePolicy {
     /// Use the database's native block cache.
+    #[default]
     Use,
     /// Bypass the native block cache for this read.
-    #[default]
     Bypass,
 }
 
@@ -296,10 +296,10 @@ impl ScanCancelFlag {
 impl ScanPipelineOptions {
     /// Resolves the bounded queue depth for a scan.
     #[must_use]
-    pub fn resolve_queue_depth(self, workers: usize, tables: usize) -> usize {
+    pub fn resolve_queue_depth(self, workers: usize, _tables: usize) -> usize {
         self.queue_depth
             .max(if self.queue_depth == 0 {
-                workers.max(1).saturating_mul(256).max(tables.max(1))
+                workers.max(1).saturating_mul(4)
             } else {
                 1
             })
@@ -450,9 +450,9 @@ mod tests {
     }
 
     #[test]
-    fn default_reads_bypass_shared_cache_and_use_shared_values() {
+    fn default_reads_use_shared_cache_and_shared_values() {
         let options = ReadOptions::default();
-        assert_eq!(options.cache_policy, CachePolicy::Bypass);
+        assert_eq!(options.cache_policy, CachePolicy::Use);
         assert_eq!(options.read_strategy, ReadStrategy::Shared);
     }
 }

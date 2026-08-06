@@ -10,12 +10,12 @@ use crate::wal;
 use bytes::Bytes;
 use rayon::ThreadPoolBuilder;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -189,10 +189,10 @@ pub struct Db {
     block_cache: table::NativeBlockCache,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct DbInner {
-    overlay: Arc<BTreeMap<Vec<u8>, Option<Bytes>>>,
-    manifest: Arc<Manifest>,
+    overlay: BTreeMap<Vec<u8>, Option<Bytes>>,
+    manifest: Manifest,
     last_sequence: u64,
     approximate_bytes: usize,
 }
@@ -256,8 +256,8 @@ impl Db {
             root,
             options,
             inner: RwLock::new(DbInner {
-                overlay: Arc::new(overlay),
-                manifest: Arc::new(manifest),
+                overlay,
+                manifest,
                 last_sequence,
                 approximate_bytes,
             }),
@@ -413,25 +413,28 @@ impl Db {
         }
         let inner = self.read_inner()?;
         let mut results = vec![None; keys.len()];
-        let mut resolved = vec![false; keys.len()];
+        let mut unresolved = BTreeMap::<Vec<u8>, Vec<usize>>::new();
         for (index, key) in keys.iter().enumerate() {
             if let Some(value) = inner.overlay.get(key.as_ref()) {
                 results[index].clone_from(value);
-                resolved[index] = true;
+            } else {
+                unresolved.entry(key.to_vec()).or_default().push(index);
             }
         }
 
         let mut table_probes = 0usize;
         let mut table_hits = 0usize;
         for table in manifest_tables(&inner.manifest).iter().rev() {
-            let candidate_indexes = keys
-                .iter()
-                .enumerate()
-                .filter_map(|(index, key)| {
-                    (!resolved[index] && table.may_contain_user_key(key.as_ref())).then_some(index)
-                })
+            if unresolved.is_empty() {
+                break;
+            }
+            let lower = table.smallest_key.as_deref().map_or(Unbounded, Included);
+            let upper = table.largest_key.as_deref().map_or(Unbounded, Included);
+            let table_keys = unresolved
+                .range::<[u8], _>((lower, upper))
+                .map(|(key, _)| Bytes::copy_from_slice(key))
                 .collect::<Vec<_>>();
-            if candidate_indexes.is_empty() {
+            if table_keys.is_empty() {
                 continue;
             }
             let table_path = self.root.join(Manifest::table_name(table.number));
@@ -439,25 +442,21 @@ impl Db {
                 continue;
             }
             table_probes = table_probes.saturating_add(1);
-            let table_keys = candidate_indexes
-                .iter()
-                .map(|index| keys[*index].clone())
-                .collect::<Vec<_>>();
             let table_results = table::get_table_entries(
                 &table_path,
                 &table_keys,
                 read_checksums(&self.options, &options),
                 read_cache(&options, &self.block_cache),
             )?;
-            for (candidate_index, value) in candidate_indexes.into_iter().zip(table_results) {
+            for (key, value) in table_keys.into_iter().zip(table_results) {
                 if let Some(value) = value {
-                    results[candidate_index] = Some(value);
-                    resolved[candidate_index] = true;
-                    table_hits = table_hits.saturating_add(1);
+                    if let Some(indexes) = unresolved.remove(key.as_ref()) {
+                        table_hits = table_hits.saturating_add(indexes.len());
+                        for index in indexes {
+                            results[index] = Some(value.clone());
+                        }
+                    }
                 }
-            }
-            if resolved.iter().all(|resolved| *resolved) {
-                break;
             }
         }
         log::debug!(
@@ -471,7 +470,7 @@ impl Db {
             "batch exact get detail (keys={}, table_hits={}, unresolved={})",
             keys.len(),
             table_hits,
-            resolved.iter().filter(|resolved| !**resolved).count()
+            unresolved.values().map(Vec::len).sum::<usize>()
         );
         Ok(results)
     }
@@ -554,8 +553,7 @@ impl Db {
         batch.set_sequence(first_sequence);
         append_batch_to_log(&self.root, inner.manifest.log_number, &batch, options)?;
         let approximate_bytes = inner.approximate_bytes;
-        inner.approximate_bytes =
-            apply_batch(Arc::make_mut(&mut inner.overlay), &batch, approximate_bytes);
+        inner.approximate_bytes = apply_batch(&mut inner.overlay, &batch, approximate_bytes);
         inner.last_sequence = last_sequence;
 
         if self.options.write_buffer_size != 0
@@ -979,42 +977,17 @@ impl Db {
             return Err(LevelDbError::ReadOnly);
         }
         let mut inner = self.write_inner()?;
-        if start.is_none() && end.is_none() {
-            return self.flush_locked(&mut inner);
-        }
-
-        let range = match (start, end) {
-            (Some(start), Some(end)) => (Included(start.to_vec()), Excluded(end.to_vec())),
+        // The current storage layout has no levels. A range-only rewrite would
+        // leave overlapping older tables alive and would not reclaim tombstones.
+        // Rewriting the complete visible state is therefore the only correct
+        // compaction boundary. Keep the range arguments for API compatibility.
+        let _requested_range = match (start, end) {
+            (Some(start), Some(end)) => (Included(start.to_vec()), Included(end.to_vec())),
             (Some(start), None) => (Included(start.to_vec()), Unbounded),
-            (None, Some(end)) => (Unbounded, Excluded(end.to_vec())),
-            (None, None) => unreachable!(),
+            (None, Some(end)) => (Unbounded, Included(end.to_vec())),
+            (None, None) => (Unbounded, Unbounded),
         };
-        let values = self.collect_visible_entries_locked(&inner, &ReadOptions::default())?;
-        let compacted: BTreeMap<Vec<u8>, Bytes> = values
-            .range(range)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let last_sequence = inner.last_sequence;
-        let manifest = Arc::make_mut(&mut inner.manifest);
-        let table_number = allocate_file_number(manifest);
-        let table_path = self.root.join(Manifest::table_name(table_number));
-        let written = table::write_native_table(
-            &table_path,
-            &compacted,
-            last_sequence,
-            self.options.compression_policy,
-        )?;
-        manifest.table_numbers.push(table_number);
-        manifest
-            .table_files
-            .push(crate::manifest::TableFileMeta::native(
-                table_number,
-                written.file_size,
-                written.smallest_internal_key,
-                written.largest_internal_key,
-            ));
-        manifest.store(&self.root)?;
-        Ok(())
+        self.rewrite_visible_state_locked(&mut inner, true)
     }
 
     /// Flushes a range into a new native `LevelDB` table.
@@ -1164,57 +1137,105 @@ impl Db {
     }
 
     fn flush_locked(&self, inner: &mut DbInner) -> Result<()> {
-        let table_number = {
-            let manifest = Arc::make_mut(&mut inner.manifest);
-            allocate_file_number(manifest)
-        };
-        let table_path = self.root.join(Manifest::table_name(table_number));
-        let values = self.collect_visible_entries_locked(inner, &ReadOptions::default())?;
-        log::debug!(
-            "flushing native table {} with {} visible entries",
-            table_path.display(),
-            values.len()
-        );
-        let written = table::write_native_table(
-            &table_path,
-            &values,
-            inner.last_sequence,
-            self.options.compression_policy,
-        )?;
+        if inner.overlay.is_empty() {
+            return Ok(());
+        }
+        self.rewrite_visible_state_locked(inner, false)
+    }
 
-        for old_table in &inner.manifest.table_numbers {
-            let old_path = self.root.join(Manifest::table_name(*old_table));
+    fn rewrite_visible_state_locked(
+        &self,
+        inner: &mut DbInner,
+        force_compaction: bool,
+    ) -> Result<()> {
+        if !force_compaction && inner.overlay.is_empty() {
+            return Ok(());
+        }
+
+        let values = self.collect_visible_entries_locked(inner, &ReadOptions::default())?;
+        let old_table_numbers = inner.manifest.table_numbers.clone();
+        let old_log_number = inner.manifest.log_number;
+        let mut next_manifest = inner.manifest.clone();
+
+        let table_number = allocate_file_number(&mut next_manifest);
+        let table_path = self.root.join(Manifest::table_name(table_number));
+        log::debug!(
+            "rewriting visible state into native table {} (entries={}, force_compaction={})",
+            table_path.display(),
+            values.len(),
+            force_compaction
+        );
+
+        let next_table = if values.is_empty() {
+            None
+        } else {
+            let written = table::write_native_table(
+                &table_path,
+                &values,
+                inner.last_sequence,
+                self.options.compression_policy,
+            )?;
+            Some(crate::manifest::TableFileMeta::native(
+                table_number,
+                written.file_size,
+                written.smallest_internal_key,
+                written.largest_internal_key,
+            ))
+        };
+
+        let new_log_number = allocate_file_number(&mut next_manifest);
+        let new_log = self.root.join(Manifest::log_name(new_log_number));
+        let new_log_file = File::create(&new_log)
+            .map_err(|error| LevelDbError::io_at("create WAL", &new_log, error))?;
+        new_log_file
+            .sync_all()
+            .map_err(|error| LevelDbError::io_at("sync WAL", &new_log, error))?;
+
+        next_manifest.log_number = new_log_number;
+        next_manifest.table_numbers = next_table
+            .as_ref()
+            .map_or_else(Vec::new, |table| vec![table.number]);
+        next_manifest.table_files = next_table.into_iter().collect();
+
+        // Commit metadata before deleting any file referenced by the previous
+        // manifest. A crash before this point leaves the old state readable; a
+        // crash after this point leaves only harmless obsolete files.
+        next_manifest.store(&self.root)?;
+        inner.manifest = next_manifest;
+        inner.overlay.clear();
+        inner.approximate_bytes = 0;
+
+        let obsolete_paths = old_table_numbers
+            .iter()
+            .map(|number| self.root.join(Manifest::table_name(*number)))
+            .collect::<Vec<_>>();
+        self.block_cache.invalidate_paths(&obsolete_paths);
+        for old_path in obsolete_paths {
             if old_path != table_path && old_path.exists() {
-                fs::remove_file(&old_path)
-                    .map_err(|error| LevelDbError::io_at("remove old table", &old_path, error))?;
+                if let Err(error) = fs::remove_file(&old_path) {
+                    log::warn!(
+                        "failed to remove obsolete table {} after manifest commit: {}",
+                        old_path.display(),
+                        error
+                    );
+                }
             }
         }
 
-        let old_log = self
-            .root
-            .join(Manifest::log_name(inner.manifest.log_number));
-        let manifest = Arc::make_mut(&mut inner.manifest);
-        manifest.table_numbers = vec![table_number];
-        manifest.table_files = vec![crate::manifest::TableFileMeta::native(
-            table_number,
-            written.file_size,
-            written.smallest_internal_key,
-            written.largest_internal_key,
-        )];
-        Arc::make_mut(&mut inner.overlay).clear();
-        inner.approximate_bytes = 0;
-        manifest.log_number = allocate_file_number(manifest);
-        manifest.store(&self.root)?;
-        let new_log = self.root.join(Manifest::log_name(manifest.log_number));
-        File::create(&new_log)
-            .map_err(|error| LevelDbError::io_at("create WAL", &new_log, error))?;
-        if old_log.exists() {
-            fs::remove_file(&old_log)
-                .map_err(|error| LevelDbError::io_at("remove old WAL", &old_log, error))?;
+        let old_log = self.root.join(Manifest::log_name(old_log_number));
+        if old_log != new_log && old_log.exists() {
+            if let Err(error) = fs::remove_file(&old_log) {
+                log::warn!(
+                    "failed to remove obsolete WAL {} after manifest commit: {}",
+                    old_log.display(),
+                    error
+                );
+            }
         }
         log::debug!(
-            "flushed native table {} and advanced WAL to {}",
-            table_path.display(),
+            "visible state rewrite committed (entries={}, tables={}, wal={})",
+            values.len(),
+            inner.manifest.table_numbers.len(),
             new_log.display()
         );
         Ok(())
@@ -1229,7 +1250,7 @@ impl Db {
     where
         F: FnMut(&[u8], &Bytes) -> Result<VisitorControl> + Send,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut outcome = ScanOutcome::empty();
         outcome.worker_threads = 1;
@@ -1247,7 +1268,7 @@ impl Db {
                         verify_checksums,
                         read_cache(options, &self.block_cache),
                         |key, value| {
-                            if !hidden_keys.contains(key) {
+                            if !hidden_keys.contains_key(key) {
                                 return visitor(key, value);
                             }
                             Ok(VisitorControl::Continue)
@@ -1289,7 +1310,7 @@ impl Db {
                 }
             }
         }
-        for (key, value) in inner.overlay.iter() {
+        for (key, value) in &inner.overlay {
             check_scan_cancelled(options)?;
             if let Some(value) = value {
                 outcome.record(value.len());
@@ -1312,7 +1333,7 @@ impl Db {
     where
         F: FnMut(&[u8], &Bytes) -> Result<VisitorControl> + Send,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut outcome = ScanOutcome::empty();
         outcome.worker_threads = 1;
@@ -1330,7 +1351,7 @@ impl Db {
                         verify_checksums,
                         read_cache(options, &self.block_cache),
                         |key, value| {
-                            if !hidden_keys.contains(key) {
+                            if !hidden_keys.contains_key(key) {
                                 return visitor(key, value);
                             }
                             Ok(VisitorControl::Continue)
@@ -1389,7 +1410,7 @@ impl Db {
     where
         F: FnMut(EntryRef<'_>) -> Result<VisitorControl> + Send,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut outcome = ScanOutcome::empty();
         outcome.worker_threads = 1;
@@ -1401,7 +1422,7 @@ impl Db {
             }
             let table_outcome =
                 table::for_each_table_entry_ref(&table_path, verify_checksums, |key, value| {
-                    if !hidden_keys.contains(key) {
+                    if !hidden_keys.contains_key(key) {
                         return visitor(EntryRef {
                             key: KeyRef::new(key),
                             value,
@@ -1415,7 +1436,7 @@ impl Db {
                 return Ok(outcome);
             }
         }
-        for (key, value) in inner.overlay.iter() {
+        for (key, value) in &inner.overlay {
             check_scan_cancelled(options)?;
             if let Some(value) = value {
                 outcome.record(value.len());
@@ -1442,7 +1463,7 @@ impl Db {
     where
         F: FnMut(EntryRef<'_>) -> Result<VisitorControl> + Send,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut outcome = ScanOutcome::empty();
         outcome.worker_threads = 1;
@@ -1457,7 +1478,7 @@ impl Db {
                 prefix,
                 verify_checksums,
                 |key, value| {
-                    if !hidden_keys.contains(key) {
+                    if !hidden_keys.contains_key(key) {
                         return visitor(EntryRef {
                             key: KeyRef::new(key),
                             value,
@@ -1503,7 +1524,7 @@ impl Db {
     where
         F: FnMut(&[u8]) -> Result<VisitorControl> + Send,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut outcome = ScanOutcome::empty();
         outcome.worker_threads = 1;
@@ -1528,7 +1549,7 @@ impl Db {
                         verify_checksums,
                         read_cache(options, &self.block_cache),
                         |key| {
-                            if !hidden_keys.contains(key) {
+                            if !hidden_keys.contains_key(key) {
                                 return visitor(key);
                             }
                             Ok(VisitorControl::Continue)
@@ -1597,7 +1618,7 @@ impl Db {
     where
         F: FnMut(&[u8]) -> Result<VisitorControl> + Send,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut outcome = ScanOutcome::empty();
         outcome.worker_threads = 1;
@@ -1614,7 +1635,7 @@ impl Db {
                         verify_checksums,
                         read_cache(options, &self.block_cache),
                         |key| {
-                            if !hidden_keys.contains(key) {
+                            if !hidden_keys.contains_key(key) {
                                 return visitor(key);
                             }
                             Ok(VisitorControl::Continue)
@@ -1646,7 +1667,7 @@ impl Db {
                 }
             }
         }
-        for (key, value) in inner.overlay.iter() {
+        for (key, value) in &inner.overlay {
             check_scan_cancelled(options)?;
             if let Some(value) = value {
                 outcome.record(value.len());
@@ -1671,7 +1692,7 @@ impl Db {
         I: Fn() -> T + Send + Sync,
         F: Fn(&mut T, &[u8]) -> Result<VisitorControl> + Send + Sync,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut partitions = Vec::new();
         let mut outcome = ScanOutcome::empty();
@@ -1690,7 +1711,7 @@ impl Db {
                         verify_checksums,
                         read_cache(options, &self.block_cache),
                         |key| {
-                            if hidden_keys.contains(key) {
+                            if hidden_keys.contains_key(key) {
                                 return Ok(VisitorControl::Continue);
                             }
                             visitor(&mut partition, key)
@@ -1726,7 +1747,7 @@ impl Db {
             }
         }
         let mut overlay_partition = init();
-        for (key, value) in inner.overlay.iter() {
+        for (key, value) in &inner.overlay {
             check_scan_cancelled(options)?;
             if let Some(value) = value {
                 outcome.record(value.len());
@@ -1752,7 +1773,7 @@ impl Db {
         I: Fn() -> T + Send + Sync,
         F: Fn(&mut T, &[u8], &Bytes) -> Result<VisitorControl> + Send + Sync,
     {
-        let hidden_keys = inner.overlay.keys().cloned().collect::<BTreeSet<_>>();
+        let hidden_keys = &inner.overlay;
         let verify_checksums = read_checksums(&self.options, options);
         let mut partitions = Vec::new();
         let mut outcome = ScanOutcome::empty();
@@ -1771,7 +1792,7 @@ impl Db {
                         verify_checksums,
                         read_cache(options, &self.block_cache),
                         |key, value| {
-                            if hidden_keys.contains(key) {
+                            if hidden_keys.contains_key(key) {
                                 return Ok(VisitorControl::Continue);
                             }
                             visitor(&mut partition, key, value)
@@ -1807,7 +1828,7 @@ impl Db {
             }
         }
         let mut overlay_partition = init();
-        for (key, value) in inner.overlay.iter() {
+        for (key, value) in &inner.overlay {
             check_scan_cancelled(options)?;
             if let Some(value) = value {
                 outcome.record(value.len());
@@ -1853,11 +1874,10 @@ impl Db {
         Ok(entries)
     }
 
-    fn read_inner(&self) -> Result<DbInner> {
+    fn read_inner(&self) -> Result<std::sync::RwLockReadGuard<'_, DbInner>> {
         self.inner
             .read()
             .map_err(|_| LevelDbError::lock_poisoned("acquiring database read lock"))
-            .map(|inner| inner.clone())
     }
 
     fn write_inner(&self) -> Result<std::sync::RwLockWriteGuard<'_, DbInner>> {
@@ -2200,14 +2220,41 @@ fn should_emit_scan_progress(options: &ReadOptions, visited: usize) -> bool {
     visited.is_multiple_of(options.pipeline.resolve_progress_interval())
 }
 
-fn scan_pool(worker_count: usize) -> Result<rayon::ThreadPool> {
-    ThreadPoolBuilder::new()
-        .num_threads(worker_count.max(1).saturating_add(1))
-        .thread_name(|index| format!("bedrock-leveldb-scan-{index}"))
-        .build()
-        .map_err(|error| {
-            LevelDbError::invalid_argument(format!("failed to build scan worker pool: {error}"))
-        })
+fn scan_pool(worker_count: usize) -> Result<Arc<rayon::ThreadPool>> {
+    static SCAN_POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+
+    let worker_count = worker_count.max(1);
+    let pools = SCAN_POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(pool) = pools
+        .lock()
+        .ok()
+        .and_then(|pools| pools.get(&worker_count).cloned())
+    {
+        return Ok(pool);
+    }
+
+    let pool = Arc::new(
+        ThreadPoolBuilder::new()
+            // `ThreadPool::scope` runs the receiver/coordinator on one pool
+            // thread, so reserve one additional thread for worker progress.
+            .num_threads(worker_count.saturating_add(1))
+            .thread_name(|index| format!("bedrock-leveldb-scan-{index}"))
+            .build()
+            .map_err(|error| {
+                LevelDbError::invalid_argument(format!("failed to build scan worker pool: {error}"))
+            })?,
+    );
+    let mut pools = pools
+        .lock()
+        .map_err(|_| LevelDbError::lock_poisoned("caching scan worker pool"))?;
+    if pools.len() >= 4 {
+        return Ok(pool);
+    }
+    Ok(Arc::clone(
+        pools
+            .entry(worker_count)
+            .or_insert_with(|| Arc::clone(&pool)),
+    ))
 }
 
 fn send_with_wait<T>(
@@ -2228,6 +2275,10 @@ fn parallel_queue_depth(options: &ReadOptions, workers: usize, tables: usize) ->
 
 fn merge_parallel_worker_metadata(outcome: &mut ScanOutcome, worker: ScanOutcome) {
     outcome.bytes_read = outcome.bytes_read.saturating_add(worker.bytes_read);
+    merge_parallel_worker_control(outcome, worker);
+}
+
+fn merge_parallel_worker_control(outcome: &mut ScanOutcome, worker: ScanOutcome) {
     outcome.tables_scanned = outcome.tables_scanned.saturating_add(worker.tables_scanned);
     outcome.worker_threads = outcome.worker_threads.max(worker.worker_threads);
     outcome.queue_wait_ms = outcome.queue_wait_ms.saturating_add(worker.queue_wait_ms);
@@ -2302,7 +2353,7 @@ fn for_each_table_paths_parallel<F>(
     verify_checksums: bool,
     cache: Option<&table::NativeBlockCache>,
     threads: usize,
-    hidden_keys: BTreeSet<Vec<u8>>,
+    hidden_keys: &BTreeMap<Vec<u8>, Option<Bytes>>,
     visitor: &mut F,
     options: &ReadOptions,
 ) -> Result<ScanOutcome>
@@ -2310,7 +2361,7 @@ where
     F: FnMut(&[u8], &Bytes) -> Result<VisitorControl> + Send,
 {
     enum TableMessage {
-        Entry(Vec<u8>, Bytes),
+        Entries(Vec<(Vec<u8>, Bytes)>),
         Error(LevelDbError),
         Outcome(ScanOutcome),
     }
@@ -2322,7 +2373,6 @@ where
     let queue_depth = parallel_queue_depth(options, worker_count, table_paths.len());
     let worker_paths = partition_paths_by_size(table_paths, worker_count);
 
-    let hidden_keys = Arc::new(hidden_keys);
     let cancelled = Arc::new(AtomicBool::new(false));
     let queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (sender, receiver) = mpsc::sync_channel::<TableMessage>(queue_depth);
@@ -2332,47 +2382,56 @@ where
         for paths in worker_paths {
             let sender = sender.clone();
             let prefix = prefix.clone();
-            let hidden_keys = hidden_keys.clone();
             let cancelled = cancelled.clone();
             let queue_wait_ms = Arc::clone(&queue_wait_ms);
             scope.spawn(move |_| {
+                let mut batch = Vec::with_capacity(256);
                 for path in paths {
                     if cancelled.load(Ordering::Relaxed) {
                         return;
                     }
+                    let mut queue_entry = |key: &[u8], value: &Bytes| {
+                        if hidden_keys.contains_key(key) {
+                            return Ok(VisitorControl::Continue);
+                        }
+                        batch.push((key.to_vec(), value.clone()));
+                        if batch.len() == 256 {
+                            let entries = std::mem::replace(&mut batch, Vec::with_capacity(256));
+                            if !send_with_wait(
+                                &sender,
+                                TableMessage::Entries(entries),
+                                &queue_wait_ms,
+                            ) {
+                                cancelled.store(true, Ordering::Relaxed);
+                                return Ok(VisitorControl::Stop);
+                            }
+                        }
+                        Ok(VisitorControl::Continue)
+                    };
                     let scan_result = if let Some(prefix) = &prefix {
                         table::for_each_table_prefix(
                             &path,
                             prefix,
                             verify_checksums,
                             cache,
-                            |key, value| {
-                                if !hidden_keys.contains(key)
-                                    && !send_with_wait(
-                                        &sender,
-                                        TableMessage::Entry(key.to_vec(), value.clone()),
-                                        &queue_wait_ms,
-                                    )
-                                {
-                                    cancelled.store(true, Ordering::Relaxed);
-                                }
-                                Ok(VisitorControl::Continue)
-                            },
+                            &mut queue_entry,
                         )
                     } else {
-                        table::for_each_table_entry(&path, verify_checksums, cache, |key, value| {
-                            if !hidden_keys.contains(key)
-                                && !send_with_wait(
-                                    &sender,
-                                    TableMessage::Entry(key.to_vec(), value.clone()),
-                                    &queue_wait_ms,
-                                )
-                            {
-                                cancelled.store(true, Ordering::Relaxed);
-                            }
-                            Ok(VisitorControl::Continue)
-                        })
+                        table::for_each_table_entry(
+                            &path,
+                            verify_checksums,
+                            cache,
+                            &mut queue_entry,
+                        )
                     };
+                    if !batch.is_empty() {
+                        let entries = std::mem::replace(&mut batch, Vec::with_capacity(256));
+                        if !send_with_wait(&sender, TableMessage::Entries(entries), &queue_wait_ms)
+                        {
+                            cancelled.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                     match scan_result {
                         Ok(outcome) => {
                             if !send_with_wait(
@@ -2404,26 +2463,30 @@ where
         for message in receiver {
             outcome.cancel_checks = outcome.cancel_checks.saturating_add(1);
             match message {
-                TableMessage::Entry(key, value) => {
-                    check_scan_cancelled(options)?;
-                    outcome.record(value.len());
-                    match visitor(&key, &value)? {
-                        VisitorControl::Continue => {}
-                        VisitorControl::Stop => {
-                            outcome.stopped = true;
-                            cancelled.store(true, Ordering::Relaxed);
-                            outcome.queue_wait_ms = outcome
-                                .queue_wait_ms
-                                .saturating_add(u128::from(queue_wait_ms.load(Ordering::Relaxed)));
-                            return Ok(outcome);
+                TableMessage::Entries(entries) => {
+                    for (key, value) in entries {
+                        check_scan_cancelled(options)?;
+                        outcome.record(value.len());
+                        match visitor(&key, &value)? {
+                            VisitorControl::Continue => {}
+                            VisitorControl::Stop => {
+                                outcome.stopped = true;
+                                cancelled.store(true, Ordering::Relaxed);
+                                outcome.queue_wait_ms = outcome.queue_wait_ms.saturating_add(
+                                    u128::from(queue_wait_ms.load(Ordering::Relaxed)),
+                                );
+                                return Ok(outcome);
+                            }
                         }
-                    }
-                    if should_emit_scan_progress(options, outcome.visited) {
-                        emit_scan_progress(options, outcome);
+                        if should_emit_scan_progress(options, outcome.visited) {
+                            emit_scan_progress(options, outcome);
+                        }
                     }
                 }
                 TableMessage::Outcome(worker_outcome) => {
-                    merge_parallel_worker_metadata(&mut outcome, worker_outcome);
+                    // Entry bytes are counted when the consumer invokes the
+                    // visitor, so only merge worker control-plane metadata.
+                    merge_parallel_worker_control(&mut outcome, worker_outcome);
                 }
                 TableMessage::Error(error) => {
                     cancelled.store(true, Ordering::Relaxed);
@@ -2438,12 +2501,13 @@ where
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn for_each_table_key_paths_parallel<F>(
     table_paths: Vec<PathBuf>,
     verify_checksums: bool,
     cache: Option<&table::NativeBlockCache>,
     threads: usize,
-    hidden_keys: BTreeSet<Vec<u8>>,
+    hidden_keys: &BTreeMap<Vec<u8>, Option<Bytes>>,
     visitor: &mut F,
     options: &ReadOptions,
 ) -> Result<ScanOutcome>
@@ -2451,7 +2515,7 @@ where
     F: FnMut(&[u8]) -> Result<VisitorControl> + Send,
 {
     enum TableMessage {
-        Key(Vec<u8>),
+        Keys(Vec<Vec<u8>>),
         Error(LevelDbError),
         Outcome(ScanOutcome),
     }
@@ -2463,7 +2527,6 @@ where
     let queue_depth = parallel_queue_depth(options, worker_count, table_paths.len());
     let worker_paths = partition_paths_by_size(table_paths, worker_count);
 
-    let hidden_keys = Arc::new(hidden_keys);
     let cancelled = Arc::new(AtomicBool::new(false));
     let queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (sender, receiver) = mpsc::sync_channel::<TableMessage>(queue_depth);
@@ -2472,27 +2535,48 @@ where
     pool.scope(|scope| {
         for paths in worker_paths {
             let sender = sender.clone();
-            let hidden_keys = hidden_keys.clone();
             let cancelled = cancelled.clone();
             let queue_wait_ms = Arc::clone(&queue_wait_ms);
             scope.spawn(move |_| {
+                let mut batch = Vec::with_capacity(256);
                 for path in paths {
                     if cancelled.load(Ordering::Relaxed) {
                         return;
                     }
                     let scan_result =
                         table::for_each_table_key(&path, verify_checksums, cache, |key| {
-                            if !hidden_keys.contains(key)
+                            if hidden_keys.contains_key(key) {
+                                return Ok(VisitorControl::Continue);
+                            }
+                            batch.push(key.to_vec());
+                            if batch.len() == 256
                                 && !send_with_wait(
                                     &sender,
-                                    TableMessage::Key(key.to_vec()),
+                                    TableMessage::Keys(std::mem::replace(
+                                        &mut batch,
+                                        Vec::with_capacity(256),
+                                    )),
                                     &queue_wait_ms,
                                 )
                             {
                                 cancelled.store(true, Ordering::Relaxed);
+                                return Ok(VisitorControl::Stop);
                             }
                             Ok(VisitorControl::Continue)
                         });
+                    if !batch.is_empty()
+                        && !send_with_wait(
+                            &sender,
+                            TableMessage::Keys(std::mem::replace(
+                                &mut batch,
+                                Vec::with_capacity(256),
+                            )),
+                            &queue_wait_ms,
+                        )
+                    {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     match scan_result {
                         Ok(outcome) => {
                             if !send_with_wait(
@@ -2521,19 +2605,21 @@ where
         for message in receiver {
             outcome.cancel_checks = outcome.cancel_checks.saturating_add(1);
             match message {
-                TableMessage::Key(key) => {
-                    check_scan_cancelled(options)?;
-                    outcome.record(0);
-                    if visitor(&key)? == VisitorControl::Stop {
-                        outcome.stopped = true;
-                        cancelled.store(true, Ordering::Relaxed);
-                        outcome.queue_wait_ms = outcome
-                            .queue_wait_ms
-                            .saturating_add(u128::from(queue_wait_ms.load(Ordering::Relaxed)));
-                        return Ok(outcome);
-                    }
-                    if should_emit_scan_progress(options, outcome.visited) {
-                        emit_scan_progress(options, outcome);
+                TableMessage::Keys(keys) => {
+                    for key in keys {
+                        check_scan_cancelled(options)?;
+                        outcome.record(0);
+                        if visitor(&key)? == VisitorControl::Stop {
+                            outcome.stopped = true;
+                            cancelled.store(true, Ordering::Relaxed);
+                            outcome.queue_wait_ms = outcome
+                                .queue_wait_ms
+                                .saturating_add(u128::from(queue_wait_ms.load(Ordering::Relaxed)));
+                            return Ok(outcome);
+                        }
+                        if should_emit_scan_progress(options, outcome.visited) {
+                            emit_scan_progress(options, outcome);
+                        }
                     }
                 }
                 TableMessage::Outcome(worker_outcome) => {
@@ -2559,7 +2645,7 @@ fn for_each_table_prefix_key_paths_parallel<F>(
     verify_checksums: bool,
     cache: Option<&table::NativeBlockCache>,
     threads: usize,
-    hidden_keys: BTreeSet<Vec<u8>>,
+    hidden_keys: &BTreeMap<Vec<u8>, Option<Bytes>>,
     visitor: &mut F,
     options: &ReadOptions,
 ) -> Result<ScanOutcome>
@@ -2567,7 +2653,7 @@ where
     F: FnMut(&[u8]) -> Result<VisitorControl> + Send,
 {
     enum TableMessage {
-        Key(Vec<u8>),
+        Keys(Vec<Vec<u8>>),
         Error(LevelDbError),
         Outcome(ScanOutcome),
     }
@@ -2586,7 +2672,6 @@ where
     );
 
     let prefix = Arc::new(prefix);
-    let hidden_keys = Arc::new(hidden_keys);
     let cancelled = Arc::new(AtomicBool::new(false));
     let queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (sender, receiver) = mpsc::sync_channel::<TableMessage>(queue_depth);
@@ -2596,10 +2681,10 @@ where
         for (worker_index, paths) in worker_paths.into_iter().enumerate() {
             let sender = sender.clone();
             let prefix = prefix.clone();
-            let hidden_keys = hidden_keys.clone();
             let cancelled = cancelled.clone();
             let queue_wait_ms = Arc::clone(&queue_wait_ms);
             scope.spawn(move |_| {
+                let mut batch = Vec::with_capacity(256);
                 log::trace!(
                     "prefix key scan worker {} started with {} table(s)",
                     worker_index,
@@ -2616,18 +2701,39 @@ where
                         verify_checksums,
                         cache,
                         |key| {
-                            if !hidden_keys.contains(key)
+                            if hidden_keys.contains_key(key) {
+                                return Ok(VisitorControl::Continue);
+                            }
+                            batch.push(key.to_vec());
+                            if batch.len() == 256
                                 && !send_with_wait(
                                     &sender,
-                                    TableMessage::Key(key.to_vec()),
+                                    TableMessage::Keys(std::mem::replace(
+                                        &mut batch,
+                                        Vec::with_capacity(256),
+                                    )),
                                     &queue_wait_ms,
                                 )
                             {
                                 cancelled.store(true, Ordering::Relaxed);
+                                return Ok(VisitorControl::Stop);
                             }
                             Ok(VisitorControl::Continue)
                         },
                     );
+                    if !batch.is_empty()
+                        && !send_with_wait(
+                            &sender,
+                            TableMessage::Keys(std::mem::replace(
+                                &mut batch,
+                                Vec::with_capacity(256),
+                            )),
+                            &queue_wait_ms,
+                        )
+                    {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     match scan_result {
                         Ok(outcome) => {
                             if !send_with_wait(
@@ -2657,19 +2763,21 @@ where
         for message in receiver {
             outcome.cancel_checks = outcome.cancel_checks.saturating_add(1);
             match message {
-                TableMessage::Key(key) => {
-                    check_scan_cancelled(options)?;
-                    outcome.record(0);
-                    if visitor(&key)? == VisitorControl::Stop {
-                        outcome.stopped = true;
-                        cancelled.store(true, Ordering::Relaxed);
-                        outcome.queue_wait_ms = outcome
-                            .queue_wait_ms
-                            .saturating_add(u128::from(queue_wait_ms.load(Ordering::Relaxed)));
-                        return Ok(outcome);
-                    }
-                    if should_emit_scan_progress(options, outcome.visited) {
-                        emit_scan_progress(options, outcome);
+                TableMessage::Keys(keys) => {
+                    for key in keys {
+                        check_scan_cancelled(options)?;
+                        outcome.record(0);
+                        if visitor(&key)? == VisitorControl::Stop {
+                            outcome.stopped = true;
+                            cancelled.store(true, Ordering::Relaxed);
+                            outcome.queue_wait_ms = outcome
+                                .queue_wait_ms
+                                .saturating_add(u128::from(queue_wait_ms.load(Ordering::Relaxed)));
+                            return Ok(outcome);
+                        }
+                        if should_emit_scan_progress(options, outcome.visited) {
+                            emit_scan_progress(options, outcome);
+                        }
                     }
                 }
                 TableMessage::Outcome(worker_outcome) => {
@@ -2694,7 +2802,7 @@ fn for_each_table_key_paths_partitioned<T, I, F>(
     verify_checksums: bool,
     cache: Option<&table::NativeBlockCache>,
     threads: usize,
-    hidden_keys: BTreeSet<Vec<u8>>,
+    hidden_keys: &BTreeMap<Vec<u8>, Option<Bytes>>,
     init: &I,
     visitor: &F,
     options: &ReadOptions,
@@ -2716,7 +2824,6 @@ where
     let queue_depth = parallel_queue_depth(options, worker_count, table_paths.len());
     let worker_paths = partition_paths_by_size(table_paths, worker_count);
 
-    let hidden_keys = Arc::new(hidden_keys);
     let cancelled = Arc::new(AtomicBool::new(false));
     let queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (sender, receiver) = mpsc::sync_channel::<TableMessage<T>>(queue_depth);
@@ -2724,7 +2831,6 @@ where
     pool.scope(|scope| {
         for paths in worker_paths {
             let sender = sender.clone();
-            let hidden_keys = hidden_keys.clone();
             let cancelled = cancelled.clone();
             let queue_wait_ms = Arc::clone(&queue_wait_ms);
             scope.spawn(move |_| {
@@ -2736,7 +2842,7 @@ where
                     }
                     let scan_result =
                         table::for_each_table_key(&path, verify_checksums, cache, |key| {
-                            if hidden_keys.contains(key) {
+                            if hidden_keys.contains_key(key) {
                                 return Ok(VisitorControl::Continue);
                             }
                             visitor(&mut partition, key)
@@ -2798,7 +2904,7 @@ fn for_each_table_paths_partitioned<T, I, F>(
     verify_checksums: bool,
     cache: Option<&table::NativeBlockCache>,
     threads: usize,
-    hidden_keys: BTreeSet<Vec<u8>>,
+    hidden_keys: &BTreeMap<Vec<u8>, Option<Bytes>>,
     init: &I,
     visitor: &F,
     options: &ReadOptions,
@@ -2820,7 +2926,6 @@ where
     let queue_depth = parallel_queue_depth(options, worker_count, table_paths.len());
     let worker_paths = partition_paths_by_size(table_paths, worker_count);
 
-    let hidden_keys = Arc::new(hidden_keys);
     let cancelled = Arc::new(AtomicBool::new(false));
     let queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (sender, receiver) = mpsc::sync_channel::<TableMessage<T>>(queue_depth);
@@ -2828,7 +2933,6 @@ where
     pool.scope(|scope| {
         for paths in worker_paths {
             let sender = sender.clone();
-            let hidden_keys = hidden_keys.clone();
             let cancelled = cancelled.clone();
             let queue_wait_ms = Arc::clone(&queue_wait_ms);
             scope.spawn(move |_| {
@@ -2843,7 +2947,7 @@ where
                         verify_checksums,
                         cache,
                         |key, value| {
-                            if hidden_keys.contains(key) {
+                            if hidden_keys.contains_key(key) {
                                 return Ok(VisitorControl::Continue);
                             }
                             visitor(&mut partition, key, value)
@@ -2969,6 +3073,59 @@ mod tests {
             db.get(b"chunk:7").expect("get"),
             Some(Bytes::from(vec![1_u8; 4096]))
         );
+        std::fs::remove_dir_all(path).expect("cleanup");
+    }
+
+    #[test]
+    fn compaction_reclaims_old_tables_and_tombstones() {
+        let path = temp_dir("compaction-reclaims");
+        let options = OpenOptions {
+            compression_policy: CompressionPolicy::None,
+            write_buffer_size: 0,
+            ..OpenOptions::default()
+        };
+        let db = Db::open(&path, options.clone()).expect("open");
+        db.put(b"a".as_slice(), b"one".as_slice(), WriteOptions::default())
+            .expect("put a");
+        db.put(b"b".as_slice(), b"two".as_slice(), WriteOptions::default())
+            .expect("put b");
+        db.flush().expect("first flush");
+        db.put(
+            b"a".as_slice(),
+            b"updated".as_slice(),
+            WriteOptions::default(),
+        )
+        .expect("update a");
+        db.delete(b"b".as_slice(), WriteOptions::default())
+            .expect("delete b");
+        db.put(
+            b"c".as_slice(),
+            b"three".as_slice(),
+            WriteOptions::default(),
+        )
+        .expect("put c");
+
+        db.compact_range_native(None, None).expect("compact");
+
+        assert_eq!(
+            db.get(b"a").expect("get a"),
+            Some(Bytes::from_static(b"updated"))
+        );
+        assert_eq!(db.get(b"b").expect("get b"), None);
+        assert_eq!(
+            db.get(b"c").expect("get c"),
+            Some(Bytes::from_static(b"three"))
+        );
+        assert_eq!(db.stats_fast().expect("stats").tables, 1);
+        drop(db);
+
+        let reopened = Db::open(&path, options).expect("reopen");
+        assert_eq!(reopened.get(b"b").expect("get deleted after reopen"), None);
+        assert_eq!(
+            reopened.get(b"c").expect("get c after reopen"),
+            Some(Bytes::from_static(b"three"))
+        );
+        drop(reopened);
         std::fs::remove_dir_all(path).expect("cleanup");
     }
 
