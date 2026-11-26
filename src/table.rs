@@ -27,7 +27,10 @@ const COMPRESSION_BEDROCK_ZLIB: u8 = 4;
 const LEVELDB_TABLE_MAGIC: u64 = 0xdb47_7524_8b80_fb57;
 const LEVELDB_FOOTER_LEN: usize = 48;
 const LEVELDB_BLOCK_TRAILER_LEN: usize = 5;
+/// Historical target for one uncompressed native data block.
 const NATIVE_DATA_BLOCK_TARGET: usize = 4 * 1024;
+/// Historical zlib effort used for native tables.
+const DEFAULT_ZLIB_LEVEL: u32 = 1;
 const NATIVE_RESTART_INTERVAL: usize = 16;
 
 enum TableBuffer {
@@ -288,7 +291,7 @@ pub(crate) fn write_table(
     }
 
     let compression_tag = compression_tag(compression);
-    let encoded = compress_payload(compression, &payload)?;
+    let encoded = compress_payload(compression, DEFAULT_ZLIB_LEVEL, &payload)?;
     let mut file_bytes = Vec::new();
     file_bytes.extend_from_slice(TABLE_MAGIC);
     file_bytes.extend_from_slice(&TABLE_VERSION.to_le_bytes());
@@ -315,6 +318,21 @@ pub(crate) fn write_native_table(
     entries: &BTreeMap<Vec<u8>, Bytes>,
     sequence: u64,
     compression: CompressionPolicy,
+) -> Result<WrittenNativeTable> {
+    write_native_table_with(path, entries, sequence, compression, NATIVE_DATA_BLOCK_TARGET, DEFAULT_ZLIB_LEVEL)
+}
+
+/// Writes a native table with an explicit block target and zlib effort.
+///
+/// Larger blocks trade point-read decompression for a better ratio when
+/// adjacent records share structure (NBT payloads, structure templates).
+pub(crate) fn write_native_table_with(
+    path: &Path,
+    entries: &BTreeMap<Vec<u8>, Bytes>,
+    sequence: u64,
+    compression: CompressionPolicy,
+    block_target: usize,
+    zlib_level: u32,
 ) -> Result<WrittenNativeTable> {
     log::trace!(
         "writing native LevelDB table {} with {} visible entries",
@@ -345,13 +363,13 @@ pub(crate) fn write_native_table(
     let data_compression = compression_tag(compression);
     let mut file_offset = 0_u64;
     let mut index_entries = Vec::new();
-    let mut block = NativeBlockBuilder::new();
+    let mut block = NativeBlockBuilder::new(block_target);
     let mut block_largest_key = Vec::new();
 
     for (key, value) in entries {
         let internal_key = internal_key(key, sequence, crate::coding::VALUE_TYPE_VALUE);
         if !block.is_empty()
-            && block.estimated_size_after(&internal_key, value) > NATIVE_DATA_BLOCK_TARGET
+            && block.estimated_size_after(&internal_key, value) > block_target
         {
             let encoded = block.finish()?;
             let handle = write_native_block(
@@ -360,6 +378,7 @@ pub(crate) fn write_native_table(
                 &encoded,
                 compression,
                 data_compression,
+                zlib_level,
             )?;
             let mut handle_bytes = Vec::new();
             write_block_handle(handle, &mut handle_bytes);
@@ -367,7 +386,7 @@ pub(crate) fn write_native_table(
                 std::mem::take(&mut block_largest_key),
                 Bytes::from(handle_bytes),
             ));
-            block = NativeBlockBuilder::new();
+            block = NativeBlockBuilder::new(block_target);
         }
         block.add(&internal_key, value)?;
         block_largest_key = internal_key;
@@ -381,6 +400,7 @@ pub(crate) fn write_native_table(
             &encoded,
             compression,
             data_compression,
+            zlib_level,
         )?;
         let mut handle_bytes = Vec::new();
         write_block_handle(handle, &mut handle_bytes);
@@ -395,6 +415,7 @@ pub(crate) fn write_native_table(
         &index_block,
         CompressionPolicy::None,
         COMPRESSION_NONE,
+        zlib_level,
     )?;
     debug_assert_eq!(index_handle.offset, index_offset);
 
@@ -427,8 +448,9 @@ fn write_native_block(
     raw: &[u8],
     compression: CompressionPolicy,
     compression_tag: u8,
+    zlib_level: u32,
 ) -> Result<BlockHandle> {
-    let encoded = compress_payload(compression, raw)?;
+    let encoded = compress_payload(compression, zlib_level, raw)?;
     let handle = BlockHandle {
         offset: *file_offset,
         size: u64::try_from(encoded.len())
@@ -455,9 +477,9 @@ struct NativeBlockBuilder {
 }
 
 impl NativeBlockBuilder {
-    fn new() -> Self {
+    fn new(target: usize) -> Self {
         Self {
-            data: Vec::with_capacity(NATIVE_DATA_BLOCK_TARGET),
+            data: Vec::with_capacity(target),
             restarts: Vec::new(),
             previous_key: Vec::new(),
             entries_since_restart: NATIVE_RESTART_INTERVAL,
@@ -2027,7 +2049,7 @@ fn internal_key(user_key: &[u8], sequence: u64, value_type: u8) -> Vec<u8> {
 }
 
 fn encode_native_block(entries: &[(Vec<u8>, Bytes)]) -> Result<Vec<u8>> {
-    let mut builder = NativeBlockBuilder::new();
+    let mut builder = NativeBlockBuilder::new(NATIVE_DATA_BLOCK_TARGET);
     for (key, value) in entries {
         builder.add(key, value)?;
     }
@@ -2051,11 +2073,11 @@ fn compression_tag(policy: CompressionPolicy) -> u8 {
     }
 }
 
-fn compress_payload(policy: CompressionPolicy, payload: &[u8]) -> Result<Vec<u8>> {
+fn compress_payload(policy: CompressionPolicy, zlib_level: u32, payload: &[u8]) -> Result<Vec<u8>> {
     match policy {
         CompressionPolicy::None => Ok(payload.to_vec()),
         CompressionPolicy::Snappy => compress_snappy(payload),
-        CompressionPolicy::Zlib => compress_zlib(payload),
+        CompressionPolicy::Zlib => compress_zlib(zlib_level, payload),
     }
 }
 
@@ -2103,11 +2125,11 @@ fn decompress_snappy(_payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(feature = "zlib")]
-fn compress_zlib(payload: &[u8]) -> Result<Vec<u8>> {
+fn compress_zlib(zlib_level: u32, payload: &[u8]) -> Result<Vec<u8>> {
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
 
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(zlib_level.min(9)));
     encoder.write_all(payload)?;
     encoder
         .finish()
@@ -2115,7 +2137,7 @@ fn compress_zlib(payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(feature = "zlib"))]
-fn compress_zlib(_payload: &[u8]) -> Result<Vec<u8>> {
+fn compress_zlib(_zlib_level: u32, _payload: &[u8]) -> Result<Vec<u8>> {
     Err(LevelDbError::unsupported(
         "zlib",
         "zlib feature is disabled",

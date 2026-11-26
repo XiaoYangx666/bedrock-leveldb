@@ -966,7 +966,50 @@ impl Db {
         self.flush()
     }
 
-    /// Flushes a range into a new native `LevelDB` table.
+    /// Rewrites the visible state with an explicit native-table block target
+    /// and zlib effort.
+    ///
+    /// Bigger blocks compress better when neighbouring records share structure,
+    /// but a point read then decompresses the whole block. `zlib_level` is
+    /// `0..=9`; 1 keeps the historical fast setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LevelDbError::ReadOnly`] when `options.read_only` is set, and
+    /// [`LevelDbError::InvalidArgument`] for a zero block size or an out-of-range
+    /// zlib level.
+    pub fn compact_range_with(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        block_size: usize,
+        zlib_level: u32,
+    ) -> Result<()> {
+        if block_size == 0 {
+            return Err(LevelDbError::invalid_argument(
+                "block size must be positive".to_string(),
+            ));
+        }
+        if zlib_level > 9 {
+            return Err(LevelDbError::invalid_argument(
+                "zlib level must be 0..=9".to_string(),
+            ));
+        }
+        if self.options.read_only {
+            return Err(LevelDbError::ReadOnly);
+        }
+        let mut inner = self.write_inner()?;
+        let _requested_range = match (start, end) {
+            (Some(start), Some(end)) => (Included(start.to_vec()), Included(end.to_vec())),
+            (Some(start), None) => (Included(start.to_vec()), Unbounded),
+            (None, Some(end)) => (Unbounded, Included(end.to_vec())),
+            (None, None) => (Unbounded, Unbounded),
+        };
+        self.rewrite_visible_state_locked(&mut inner, true, block_size, zlib_level)
+    }
+
+    /// Flushes a range into a new native `LevelDB` table with the default
+    /// block target and zlib effort.
     ///
     /// # Errors
     ///
@@ -987,7 +1030,7 @@ impl Db {
             (None, Some(end)) => (Unbounded, Included(end.to_vec())),
             (None, None) => (Unbounded, Unbounded),
         };
-        self.rewrite_visible_state_locked(&mut inner, true)
+        self.rewrite_visible_state_locked(&mut inner, true, 4 * 1024, 1)
     }
 
     /// Flushes a range into a new native `LevelDB` table.
@@ -1140,13 +1183,15 @@ impl Db {
         if inner.overlay.is_empty() {
             return Ok(());
         }
-        self.rewrite_visible_state_locked(inner, false)
+        self.rewrite_visible_state_locked(inner, false, 4 * 1024, 1)
     }
 
     fn rewrite_visible_state_locked(
         &self,
         inner: &mut DbInner,
         force_compaction: bool,
+        block_size: usize,
+        zlib_level: u32,
     ) -> Result<()> {
         if !force_compaction && inner.overlay.is_empty() {
             return Ok(());
@@ -1169,11 +1214,13 @@ impl Db {
         let next_table = if values.is_empty() {
             None
         } else {
-            let written = table::write_native_table(
+            let written = table::write_native_table_with(
                 &table_path,
                 &values,
                 inner.last_sequence,
                 self.options.compression_policy,
+                block_size,
+                zlib_level,
             )?;
             Some(crate::manifest::TableFileMeta::native(
                 table_number,
